@@ -200,7 +200,8 @@ class Module extends \Aurora\System\Module\AbstractModule
         $oServer = \Afterlogic\DAV\Server::getInstance();
         $oServer->setBaseUri($sRequestUri);
 
-        \Afterlogic\DAV\Server::getInstance()->exec();
+        \Aurora\System\DavRequestGuard::register($oServer);
+        $oServer->exec();
     }
 
     /**
