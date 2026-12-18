@@ -9,7 +9,9 @@ use Sabre\CalDAV\Backend\AbstractBackend;
 use Sabre\CalDAV\Backend\SchedulingSupport;
 use Sabre\CalDAV\Xml\Property\SupportedCalendarComponentSet;
 use Sabre\VObject\Component\VCalendar;
+use Sabre\VObject\ITip\Broker;
 use Sabre\VObject\ITip\Message as ITipMessage;
+use Sabre\VObject\Reader;
 
 /**
  * CalDAV backend that keeps calendars, events and scheduling inboxes in memory
@@ -244,6 +246,52 @@ class CalDAVScheduleLocalDeliveryTest extends TestCase
         $this->assertSame('1.2;Message delivered locally', $message->scheduleStatus);
         $this->assertCount(1, $this->backend->objects[$attendeeCalendar['id']]);
         $this->assertCount(1, $this->backend->inboxes[self::ATTENDEE]);
+    }
+
+    public function testGuestCanRespondAndChangeStatusFromLocallyDeliveredEvent(): void
+    {
+        $organizer = 'mailto:organizer@example.com';
+        $attendee = 'mailto:attendee@example.com';
+        $organizerCalendar = $this->backend->addCalendar(self::ORGANIZER, 'MyCalendar-organizer');
+        $attendeeCalendar = $this->backend->addCalendar(self::ATTENDEE, 'MyCalendar-attendee');
+        $plugin = $this->plugin([$organizer => self::ORGANIZER, $attendee => self::ATTENDEE]);
+
+        $request = $this->requestTo($attendee);
+        $request->message->VEVENT->ATTENDEE['PARTSTAT'] = 'NEEDS-ACTION';
+        $request->message->VEVENT->ATTENDEE['RSVP'] = 'TRUE';
+        $this->backend->createCalendarObject($organizerCalendar['id'], 'meeting.ics', $request->message->serialize());
+        $plugin->scheduleLocalDelivery($request);
+        $this->assertSame('1.2', $request->getScheduleStatus());
+
+        $guestObjects = $this->backend->getCalendarObjects($attendeeCalendar['id']);
+        $this->assertCount(1, $guestObjects);
+        $guestObject = $guestObjects[0];
+        $guestEvent = Reader::read($guestObject['calendardata']);
+        $this->assertSame('NEEDS-ACTION', (string) $guestEvent->VEVENT->ATTENDEE['PARTSTAT']);
+
+        $broker = new Broker();
+        foreach (['ACCEPTED', 'TENTATIVE', 'DECLINED', 'ACCEPTED'] as $status) {
+            $updated = clone $guestEvent;
+            $updated->VEVENT->ATTENDEE['PARTSTAT'] = $status;
+            unset($updated->VEVENT->ATTENDEE['RSVP']);
+            $messages = $broker->parseEvent($updated, [$attendee], $guestEvent);
+
+            $this->assertCount(1, $messages);
+            $reply = $messages[0];
+            $this->assertSame('REPLY', $reply->method);
+            $this->assertSame($organizer, $reply->recipient);
+            $this->assertSame($status, (string) $reply->message->VEVENT->ATTENDEE['PARTSTAT']);
+
+            $plugin->scheduleLocalDelivery($reply);
+            $this->assertSame('1.2', $reply->getScheduleStatus());
+            $saved = Reader::read($this->backend->objects[$organizerCalendar['id']]['meeting.ics']);
+            $this->assertSame($status, (string) $saved->VEVENT->ATTENDEE['PARTSTAT']);
+
+            $this->backend->updateCalendarObject($attendeeCalendar['id'], $guestObject['uri'], $updated->serialize());
+            $guestEvent = $updated;
+        }
+
+        $this->assertCount(4, $this->backend->inboxes[self::ORGANIZER]);
     }
 
     public function testDeliveredEventKeepsRecipientDefaultCalendarPreference(): void
